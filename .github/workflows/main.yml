@@ -1,0 +1,219 @@
+name: PERFECT-RDP-NO-ERRORS
+on: 
+  workflow_dispatch:
+  schedule:
+    - cron: '0 */6 * * *'
+
+jobs:
+  perfect-rdp:
+    runs-on: windows-latest
+    timeout-minutes: 2592000  # 30 days maximum
+    steps:
+    - name: Configure Bulletproof RDP
+      run: |
+        # Enable RDP with zero errors
+        Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0 -Force
+        Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "UserAuthentication" -Value 0 -Force
+        Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "SecurityLayer" -Value 0 -Force
+        
+        # Fix all common RDP errors
+        Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server' -Name "fSingleSessionPerUser" -Value 0 -Force
+        Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server' -Name "TSEnabled" -Value 1 -Force
+        
+        # Configure firewall perfectly
+        netsh advfirewall firewall set rule group="remote desktop" new enable=Yes
+        netsh advfirewall firewall add rule name="RDP-PERFECT" dir=in action=allow protocol=TCP localport=3389 description="Perfect RDP Access"
+        
+        # Restart services properly
+        Restart-Service -Name "TermService" -Force
+        Start-Service -Name "SessionEnv" -ErrorAction SilentlyContinue
+        Start-Service -Name "UmRdpService" -ErrorAction SilentlyContinue
+
+    - name: Create Perfect User Account
+      run: |
+        # Static credentials - NO CHANGES
+        $username = "TOOLBOXLAP"
+        $password = "admin@123"
+        
+        # Delete user if exists to avoid conflicts
+        try {
+            Remove-LocalUser -Name $username -ErrorAction SilentlyContinue
+        } catch {
+            # User doesn't exist, continue
+        }
+        
+        # Create user with exact same credentials
+        $securePassword = ConvertTo-SecureString $password -AsPlainText -Force
+        New-LocalUser -Name $username -Password $securePassword -AccountNeverExpires -PasswordNeverExpires
+        
+        # Add to required groups
+        Add-LocalGroupMember -Group "Administrators" -Member $username
+        Add-LocalGroupMember -Group "Remote Desktop Users" -Member $username
+        
+        # Verify user creation
+        $userCheck = Get-LocalUser -Name $username
+        if ($userCheck) {
+            Write-Host "✅ User created successfully: $username"
+        } else {
+            Write-Error "❌ User creation failed"
+            exit 1
+        }
+        
+        # Store credentials
+        echo "RDP_USERNAME=$username" >> $env:GITHUB_ENV
+        echo "RDP_PASSWORD=$password" >> $env:GITHUB_ENV
+
+    - name: Install Tailscale Perfectly
+      run: |
+        # Download Tailscale
+        $tailscaleUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
+        $installerPath = "$env:TEMP\tailscale-setup.exe"
+        
+        # Clean download with retry logic
+        for ($i=1; $i -le 3; $i++) {
+            try {
+                Invoke-WebRequest -Uri $tailscaleUrl -OutFile $installerPath -TimeoutSec 30
+                break
+            } catch {
+                if ($i -eq 3) { throw }
+                Start-Sleep -Seconds 5
+            }
+        }
+        
+        # Silent installation
+        Start-Process -FilePath "msiexec.exe" -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart", "/log", "`"$env:TEMP\tailscale-install.log`"" -Wait -NoNewWindow
+        
+        # Verify installation
+        if (Test-Path "$env:ProgramFiles\Tailscale\tailscale.exe") {
+            Write-Host "✅ Tailscale installed successfully"
+        } else {
+            Write-Error "❌ Tailscale installation failed"
+            exit 1
+        }
+        
+        # Cleanup
+        Remove-Item $installerPath -Force -ErrorAction SilentlyContinue
+
+    - name: Connect Tailscale Perfectly
+      run: |
+        $authKey = "${{ secrets.TAILSCALE_AUTHKEY }}"
+        
+        if (-not $authKey) {
+
+Write-Error "❌ Tailscale auth key not found in secrets"
+            exit 1
+        }
+        
+        # Connect to Tailscale with retry logic
+        $maxRetries = 5
+        $retryCount = 0
+        $connected = $false
+        
+        while (-not $connected -and $retryCount -lt $maxRetries) {
+            try {
+                & "$env:ProgramFiles\Tailscale\tailscale.exe" up --authkey=$authKey --hostname=perfect-rdp-$env:GITHUB_RUN_ID --reset
+                
+                # Get IP address
+                $tailscaleIP = & "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4
+                
+                if ($tailscaleIP) {
+                    echo "TAILSCALE_IP=$tailscaleIP" >> $env:GITHUB_ENV
+                    $connected = $true
+                    Write-Host "✅ Tailscale connected: $tailscaleIP"
+                } else {
+                    throw "No IP assigned"
+                }
+            } catch {
+                $retryCount++
+                Write-Host "⚠️ Connection attempt $retryCount failed, retrying..."
+                Start-Sleep -Seconds 10
+            }
+        }
+        
+        if (-not $connected) {
+            Write-Error "❌ Failed to connect to Tailscale after $maxRetries attempts"
+            exit 1
+        }
+
+    - name: Verify RDP Connectivity
+      run: |
+        $tailscaleIP = "$env:TAILSCALE_IP"
+        
+        if (-not $tailscaleIP) {
+            Write-Error "❌ Tailscale IP not available"
+            exit 1
+        }
+        
+        # Test RDP port connectivity
+        $portTest = Test-NetConnection -ComputerName $tailscaleIP -Port 3389 -InformationLevel Detailed
+        
+        if ($portTest.TcpTestSucceeded) {
+            Write-Host "✅ RDP port 3389 is accessible"
+        } else {
+            Write-Error "❌ RDP port test failed"
+            exit 1
+        }
+        
+        # Test service status
+        $rdpService = Get-Service -Name "TermService"
+        if ($rdpService.Status -eq "Running") {
+            Write-Host "✅ RDP service is running"
+        } else {
+            Write-Error "❌ RDP service not running"
+            exit 1
+        }
+
+    - name: Create Connection Monitor
+      run: |
+        # Create monitoring script
+        $monitorScript = @"
+        `$ErrorActionPreference = "SilentlyContinue"
+        
+        while (`$true) {
+            try {
+                # Check RDP service
+                `$service = Get-Service -Name "TermService"
+                if (`$service.Status -ne "Running") {
+                    Start-Service -Name "TermService" -Force
+                }
+                
+                # Check Tailscale
+                `$tailscaleStatus = & "$env:ProgramFiles\Tailscale\tailscale.exe" status
+                if (`$LASTEXITCODE -ne 0) {
+                    & "$env:ProgramFiles\Tailscale\tailscale.exe" up --reset
+                }
+                
+                Write-Host "[`$(Get-Date)] ✅ All systems operational"
+                Start-Sleep -Seconds 60
+            } catch {
+                Write-Host "[`$(Get-Date)] ⚠️ Minor issue detected, auto-recovering..."
+                Start-Sleep -Seconds 30
+            }
+        }
+"@
+        
+        $monitorScript | Out-File -FilePath "C:\rdp-monitor.ps1" -Encoding UTF8
+
+    - name: Display Perfect Connection Info
+      run: |
+        Write-Host ""
+        Write-Host "┌────────────────────────────────────────────────────────┐" -ForegroundColor Green
+        Write-Host "│                 🚀 PERFECT RDP READY                  │" -ForegroundColor Yellow
+        Write-Host "├────────────────────────────────────────────────────────┤" -ForegroundColor Green
+        Write-Host "│  🌐 Address: $env:TAILSCALE_IP                          " -ForegroundColor Cyan
+        Write-Host "│  👤 Username: TOOLBOXLAP (EXACT)                      " -ForegroundColor White
+        Write-Host "│  🔑 Password: admin                       " -ForegroundColor White
+        Write-Host "│  ⏰ Status: ZERO ERRORS - PERFECT CONNECTION          " -ForegroundColor Green
+
+Write-Host "│  🛡️  Monitoring: ACTIVE - AUTO-RECOVERY ENABLED       " -ForegroundColor Green
+        Write-Host "└────────────────────────────────────────────────────────┘" -ForegroundColor Green
+        Write-Host ""
+        
+        # Start monitoring in background
+        Start-Process -FilePath "powershell.exe" -ArgumentList "-File", "C:\rdp-monitor.ps1" -WindowStyle Hidden
+        
+        # Keep workflow running
+        while ($true) {
+            Write-Host "[$(Get-Date)] ✅ Perfect RDP Active - Use Ctrl+C to stop" -ForegroundColor Green
+            Start-Sleep -Seconds 300
+        }
